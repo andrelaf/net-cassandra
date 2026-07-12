@@ -1,0 +1,54 @@
+# Stack de demonstração: Apache Cassandra + ScyllaDB lado a lado.
+# Ambos falam CQL (mesmo driver .NET), o que permite comparar comportamento,
+# throughput de escrita e particionamento entre as duas engines.
+services:
+  # ---------------------------------------------------------------------------
+  # Apache Cassandra 5.x — banco wide-column de referência (JVM).
+  # ---------------------------------------------------------------------------
+  cassandra:
+    image: cassandra:5.0
+    container_name: cass-demo-cassandra
+    ports:
+      - "9042:9042"          # porta nativa CQL
+    environment:
+      - CASSANDRA_CLUSTER_NAME=demo-cluster
+      - CASSANDRA_DC=dc1
+      - CASSANDRA_RACK=rack1
+      - CASSANDRA_ENDPOINT_SNITCH=GossipingPropertyFileSnitch
+      # Cassandra é faminto por memória; limitamos a heap para rodar em laptop.
+      - MAX_HEAP_SIZE=1024M
+      - HEAP_NEWSIZE=256M
+    healthcheck:
+      test: ["CMD-SHELL", "cqlsh -e 'describe keyspaces' || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 90s
+    volumes:
+      - cassandra-data:/var/lib/cassandra
+
+  # ---------------------------------------------------------------------------
+  # ScyllaDB 6.x — reimplementação em C++ (shard-per-core), compatível com CQL.
+  # Exposto em 9043 no host para conviver com o Cassandra na 9042.
+  # ---------------------------------------------------------------------------
+  scylla:
+    image: scylladb/scylla:6.2
+    container_name: cass-demo-scylla
+    # --smp limita cores; --overprovisioned e --memory ajudam em ambiente dev.
+    command: --smp 2 --memory 2G --overprovisioned 1 --api-address 0.0.0.0
+    ports:
+      - "9043:9042"          # porta nativa CQL (host 9043 -> container 9042)
+      - "9180:9180"          # métricas Prometheus do Scylla
+      - "10000:10000"        # API REST de administração do Scylla
+    healthcheck:
+      test: ["CMD-SHELL", "cqlsh -e 'describe keyspaces' || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 60s
+    volumes:
+      - scylla-data:/var/lib/scylla
+
+volumes:
+  cassandra-data:
+  scylla-data:

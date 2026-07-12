@@ -427,3 +427,9 @@ FodyWeavers.xsd
 *.msix
 *.msm
 *.msp
+
+# Frontend (Vite/React)
+web/dist/
+web/node_modules/
+web/*.tsbuildinfo
+.vite/

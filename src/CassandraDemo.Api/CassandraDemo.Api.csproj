@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Driver DataStax para Apache Cassandra (compatível com ScyllaDB via CQL). -->
+    <PackageReference Include="CassandraCSharpDriver" Version="3.22.0" />
+    <!-- OpenAPI nativo do ASP.NET Core 10 para documentar/testar os endpoints. -->
+    <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="10.0.0" />
+  </ItemGroup>
+
+</Project>
