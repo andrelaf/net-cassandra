@@ -116,9 +116,11 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
 INSERT INTO sensor_latest (sensor_id, reading_at, temperature, humidity, region)
 VALUES (?, ?, ?, ?, ?)");
 
+        // Mesmas 8 colunas do insert bucketed: a única variável entre os dois é a chave
+        // de partição, que é o que o benchmark quer medir.
         var insertHot = await session.PrepareAsync(@"
-INSERT INTO telemetry_hot (bucket, reading_at, sensor_id, temperature)
-VALUES (?, ?, ?, ?)");
+INSERT INTO telemetry_hot (bucket, reading_at, sensor_id, day, temperature, humidity, pressure, battery, region)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
 
         var incCounter = await session.PrepareAsync(@"
 UPDATE ingest_counters SET writes = writes + ? WHERE target = ? AND day = ?");

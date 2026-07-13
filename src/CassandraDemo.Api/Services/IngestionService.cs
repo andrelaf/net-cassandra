@@ -28,6 +28,12 @@ public sealed class IngestionService
         var distinctPartitions = req.PartitionStrategy == PartitionStrategy.SingleHot
             ? 1 : req.Sensors;
 
+        // Warm-up descartado: a primeira carga de um processo paga JIT, ramp-up do pool de
+        // conexões e cache de metadata do driver. Sem isso a PRIMEIRA estratégia executada sai
+        // artificialmente lenta — e como a UI roda Bucketed primeiro, era ela que levava a
+        // penalidade, invertendo a comparação e fazendo o hot partition parecer mais rápido.
+        await WarmUpAsync(bundle, profile, req.PartitionStrategy, batches);
+
         long completed = 0;
         var latenciesMs = new System.Collections.Concurrent.ConcurrentBag<double>();
         var sw = Stopwatch.StartNew();
@@ -64,6 +70,11 @@ public sealed class IngestionService
         await run; // propaga exceções
         sw.Stop();
 
+        // Fora do cronômetro: as tabelas companheiras fazem parte do modelo query-first
+        // (a mesma ingestão alimenta várias tabelas desnormalizadas), mas contá-las no tempo
+        // medido distorceria a comparação bucketed x hot, que é sobre particionamento.
+        await PersistCompanionsAsync(req, bundle, profile, batches);
+
         var elapsedMs = sw.Elapsed.TotalMilliseconds;
         var result = new BenchmarkResult
         {
@@ -88,6 +99,50 @@ public sealed class IngestionService
             AverageThroughput = result.ThroughputPerSecond,
             Result = result,
         };
+    }
+
+    /// <summary>
+    /// Alimenta as tabelas desnormalizadas que acompanham a série temporal:
+    /// <c>sensor_latest</c> (uma linha por sensor, upsert — leitura O(1) do estado atual) e
+    /// <c>ingest_counters</c> (contador CQL de escritas por engine/dia). Sem isso as duas
+    /// ficam vazias e a consulta de "último valor" não devolve nada.
+    /// </summary>
+    private static async Task PersistCompanionsAsync(
+        BenchmarkRequest req, SessionBundle bundle, string profile, IReadOnlyList<BatchPlan> batches)
+    {
+        if (batches.Count == 0) return;
+        var p = bundle.Prepared;
+
+        // Estado atual = leitura de maior reading_at de cada sensor.
+        var latest = new Dictionary<string, Reading>();
+        foreach (var plan in batches)
+            foreach (var r in plan.Readings)
+                if (!latest.TryGetValue(r.SensorId, out var cur) || r.ReadingAt > cur.ReadingAt)
+                    latest[r.SensorId] = r;
+
+        await Task.WhenAll(latest.Values.Select(r => bundle.Session.ExecuteAsync(
+            p.UpsertLatest.Bind(r.SensorId, r.ReadingAt, r.Temperature, r.Humidity, r.Region), profile)));
+
+        // Contador CQL: acumula entre execuções (é essa a semântica de um counter).
+        var d = DateOnly.Parse(batches[0].Readings[0].Day);
+        await bundle.Session.ExecuteAsync(
+            p.IncCounter.Bind(req.TotalWrites, req.Target.ToString(), new LocalDate(d.Year, d.Month, d.Day)),
+            profile);
+    }
+
+    /// <summary>
+    /// Executa um punhado de batches sem medir, só para aquecer JIT/conexões. Reusa os
+    /// próprios batches da carga: as linhas são reescritas na medição (upsert), então o
+    /// resultado final não muda.
+    /// </summary>
+    private static async Task WarmUpAsync(
+        SessionBundle bundle, string profile, PartitionStrategy strategy,
+        IReadOnlyList<BatchPlan> batches)
+    {
+        const int warmUpBatches = 24;
+        var sample = batches.Take(Math.Min(warmUpBatches, batches.Count));
+        await Task.WhenAll(sample.Select(plan =>
+            bundle.Session.ExecuteAsync(BindBatch(bundle, strategy, plan), profile)));
     }
 
     private async Task ExecuteAllAsync(
@@ -132,7 +187,10 @@ public sealed class IngestionService
         {
             if (strategy == PartitionStrategy.SingleHot)
             {
-                batch.Add(p.InsertHot.Bind("ALL", r.ReadingAt, r.SensorId, r.Temperature));
+                // Bucket constante: token('ALL') é sempre o mesmo -> uma partição só.
+                // Os mesmos 8 valores da escrita bucketed, para a comparação ser justa.
+                batch.Add(p.InsertHot.Bind(
+                    "ALL", r.ReadingAt, r.SensorId, r.Day, r.Temperature, r.Humidity, r.Pressure, r.Battery, r.Region));
             }
             else
             {

@@ -80,6 +80,15 @@ const COMPARISON: { aspect: string; cassandra: string; scylla: string }[] = [
   { aspect: "Ecossistema / maturidade", cassandra: "Maior e mais antigo (2008)", scylla: "Mais novo (2015), crescendo rápido" },
 ];
 
+/** Diagrama do papel de cada metade da chave primária — o conceito central da demo. */
+const KEY_DIAGRAM = `PRIMARY KEY ( (sensor_id, day) , reading_at )
+              └───── partição ─────┘   └ clustering ┘
+                      │                      │
+                      ▼                      ▼
+              vira o TOKEN            apenas ORDENA as linhas
+        (decide EM QUE MÁQUINA          DENTRO da partição
+            o dado vai morar)          (não muda o token!)`;
+
 export function Overview() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -208,11 +217,129 @@ export function Overview() {
         </Card>
       </div>
 
+      {/* -------------------- O conceito central: a chave primária -------------------- */}
+      <Card
+        title="O conceito central: a chave primária decide tudo"
+        desc="Se você levar só uma ideia desta demo, que seja esta. No Cassandra/ScyllaDB a chave primária tem duas metades com papéis completamente diferentes — e confundi-las é a origem da maioria dos problemas de performance."
+      >
+        <pre className="code">{KEY_DIAGRAM}</pre>
+        <div className="grid grid-2" style={{ marginTop: 16 }}>
+          <div className="feature">
+            <div className="feature-icon">🎯</div>
+            <div>
+              <div className="feature-title">Chave de partição — o parêntese interno</div>
+              <div className="feature-text">
+                Só o que está dentro dos parênteses internos passa pela função de hash (Murmur3)
+                e vira um <strong>token</strong>. O token é o endereço: é ele que decide em qual
+                máquina do cluster aquela linha vai morar. Chaves variadas → tokens variados →
+                carga espalhada por todos os nós.
+              </div>
+            </div>
+          </div>
+          <div className="feature">
+            <div className="feature-icon">📑</div>
+            <div>
+              <div className="feature-title">Colunas de clustering — o resto</div>
+              <div className="feature-text">
+                Elas <strong>não influenciam em nada</strong> onde o dado mora. Servem para ordenar
+                as linhas <em>dentro</em> da partição já escolhida (e para diferenciar uma linha da
+                outra). Podem variar à vontade que o token continua o mesmo.
+              </div>
+            </div>
+          </div>
+        </div>
+      </Card>
+
+      {/* -------------------- Pattern x antipadrão -------------------- */}
+      <Card
+        title="O pattern e o antipadrão — a diferença é um parêntese"
+        desc="A demo grava os mesmos dados de telemetria em duas tabelas propositalmente diferentes. Repare que sensor_id aparece nas duas: o que muda é de que lado do parêntese ele cai."
+      >
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Tabela</th>
+                <th>Chave primária</th>
+                <th>O que acontece</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td className="muted">✅ <strong>telemetry_by_sensor_day</strong><br />(o pattern)</td>
+                <td className="mono">((sensor_id, day), reading_at)</td>
+                <td style={{ whiteSpace: "normal" }}>
+                  <code>sensor_id</code> está <strong>dentro</strong> da chave de partição, então cada
+                  sensor gera um token diferente e a carga <strong>espalha</strong> pelo anel. E o{" "}
+                  <code>day</code> fecha a partição a um dia de leituras — sem ele, a partição de um
+                  sensor cresceria para sempre.
+                </td>
+              </tr>
+              <tr>
+                <td className="muted">❌ <strong>telemetry_hot</strong><br />(o antipadrão)</td>
+                <td className="mono">((bucket), reading_at, sensor_id)</td>
+                <td style={{ whiteSpace: "normal" }}>
+                  <code>bucket</code> é sempre a constante <code>'ALL'</code>, então{" "}
+                  <code>token('ALL')</code> nunca muda: <strong>tudo cai numa única partição</strong>.
+                  O <code>sensor_id</code> aqui é clustering — ele ordena, mas não espalha nada.
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div className="callout bad" style={{ marginTop: 16 }}>
+          <strong>Por que a hot partition é ruim:</strong> (1) <strong>não escala</strong> — todo o
+          tráfego vai para um token, logo para um conjunto de réplicas; adicionar nós ao cluster não
+          ajuda em nada, porque o hash não varia. (2) <strong>cresce sem limite</strong> — sem um bucket
+          que a feche, vira uma partição gigante que degrada leitura, compaction e memória.
+          (3) <strong>vira gargalo de CPU</strong> — no ScyllaDB, que é <em>shard-per-core</em>, uma
+          partição mora em <strong>um único core</strong>, enquanto os outros ficam ociosos.
+        </div>
+        <div className="callout" style={{ marginTop: 12 }}>
+          <strong>Dá para conferir no banco.</strong> Todas as linhas da tabela hot têm literalmente o
+          mesmo token:<br />
+          <code>docker exec cass-demo-cassandra cqlsh -e "SELECT token(bucket), bucket FROM iot.telemetry_hot PER PARTITION LIMIT 3;"</code>
+        </div>
+      </Card>
+
+      {/* -------------------- Expectativas honestas do benchmark -------------------- */}
+      <Card
+        title="O que esperar do benchmark — leia antes de rodar"
+        desc="As duas tabelas têm de propósito as mesmas colunas e a mesma compaction, para o benchmark medir particionamento e não tamanho de linha. Mesmo assim, as duas engines NÃO reagem igual neste ambiente de um nó só — e entender o porquê é metade da lição."
+      >
+        <div className="grid grid-2">
+          <div className="callout good">
+            <strong><span style={{ color: "var(--scylla)" }}>●</span> ScyllaDB — a queda aparece (~1,5×)</strong>
+            <br />
+            O antipadrão se prova aqui. A arquitetura <em>shard-per-core</em> prende a partição única a
+            um único núcleo de CPU, enquanto a tabela bucketed usa todos eles. O throughput cai e a
+            latência de cauda (p99) sobe — é a fila se formando naquele core sobrecarregado.
+          </div>
+          <div className="callout bad">
+            <strong><span style={{ color: "var(--cassandra)" }}>●</span> Cassandra — dá empate, e está certo</strong>
+            <br />
+            Isso <strong>não é um bug da demo</strong>. O Cassandra não faz sharding por core, então num
+            cluster de <strong>um nó só com RF=1</strong> a partição quente não tem penalidade na{" "}
+            <em>escrita</em>: tudo iria para aquele nó de qualquer jeito. O custo dela é real, mas mora
+            em outro lugar — ver abaixo.
+          </div>
+        </div>
+        <div className="callout" style={{ marginTop: 16 }}>
+          <strong>Então onde a hot partition machuca o Cassandra?</strong> Na <strong>leitura e na
+          compaction</strong>, conforme a partição incha sem limite ao longo do tempo — e, num cluster
+          <strong> multi-nó</strong>, como <em>hotspot</em>: um nó torrando CPU enquanto os outros
+          dormem. Uma rajada curta de escrita contra um nó único não tem como mostrar nenhum dos dois.
+          Por isso a prova que vale para <strong>as duas engines</strong> está na aba{" "}
+          <strong>Particionamento</strong>: lá você vê todos os tokens do modo hot colapsarem em um
+          único ponto do anel. Essa é a causa raiz; a queda de throughput é só um dos sintomas.
+        </div>
+      </Card>
+
       <Card title="Como explorar" desc="Cada aba isola um conceito, com chamadas reais às duas engines.">
         <div className="callout">
           <strong>1. Modelagem / Schema</strong> — veja o DDL e a justificativa de cada tabela.<br />
-          <strong>2. Benchmark de escrita</strong> — dispare uma carga write-heavy e acompanhe throughput e latência ao vivo (SSE). Compare Cassandra × ScyllaDB e bucketed × hot partition.<br />
-          <strong>3. Particionamento</strong> — calcule tokens Murmur3 reais e veja a distribuição no anel.<br />
+          <strong>2. Benchmark de escrita</strong> — dispare uma carga write-heavy e acompanhe throughput e latência ao vivo (SSE). Compare Cassandra × ScyllaDB e bucketed × hot partition (veja acima o que esperar de cada engine).<br />
+          <strong>3. Particionamento</strong> — calcule tokens Murmur3 reais e veja a distribuição no anel. É aqui que a hot partition fica visível nas duas engines.<br />
           <strong>4. Consulta série temporal</strong> — leia uma partição (sensor + dia) e veja o clustering em ação.
         </div>
       </Card>

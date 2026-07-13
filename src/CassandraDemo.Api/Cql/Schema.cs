@@ -61,12 +61,29 @@ CREATE TABLE IF NOT EXISTS telemetry_hot (
     bucket      text,
     reading_at  timestamp,
     sensor_id   text,
+    day         text,
     temperature double,
+    humidity    double,
+    pressure    double,
+    battery     double,
+    region      text,
     PRIMARY KEY ((bucket), reading_at, sensor_id)
-) WITH CLUSTERING ORDER BY (reading_at DESC);",
-            "Tabela ANTI-PADRÃO usada só para comparação: bucket é constante ('ALL'), " +
-            "então TODA escrita cai na mesma partição (hot partition). Demonstra a queda de " +
-            "throughput e o desbalanceamento no anel de tokens."
+) WITH CLUSTERING ORDER BY (reading_at DESC)
+  AND compaction = { 'class': 'TimeWindowCompactionStrategy', 'compaction_window_unit': 'DAYS', 'compaction_window_size': 1 };",
+            "Tabela ANTI-PADRÃO usada só para comparação: bucket é constante ('ALL'), então " +
+            "token('ALL') é sempre o mesmo e TODA escrita cai na mesma partição (hot partition). " +
+            "Repare que sensor_id aparece aqui e em telemetry_by_sensor_day — a diferença é o lado " +
+            "do parêntese: dentro da chave de partição ele espalha; fora (clustering) ele só ordena. " +
+            "Colunas e compaction são idênticas às da tabela bucketed de propósito: assim o benchmark " +
+            "isola a variável 'particionamento' em vez de medir tamanho de payload. " +
+            "IMPORTANTE — o que esperar do benchmark neste setup single-node: no ScyllaDB a queda de " +
+            "throughput é nítida (~1,5x), porque a arquitetura shard-per-core prende a partição única a " +
+            "UM core enquanto a bucketed usa todos. No Cassandra o benchmark dá empate, e isso é " +
+            "esperado: ele não faz sharding por core, então num nó só com RF=1 a partição quente não " +
+            "tem penalidade no caminho de ESCRITA — tudo iria para aquele nó de qualquer forma. O custo " +
+            "dela no Cassandra é real, mas aparece na LEITURA e na compaction conforme a partição cresce " +
+            "sem limite, e num cluster multi-nó como hotspot de nó. Use a aba de Particionamento para ver " +
+            "a causa raiz (todos os tokens colapsados em um ponto do anel), que vale para as duas engines."
         ),
         (
             "ingest_counters",

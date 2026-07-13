@@ -102,6 +102,7 @@ Abra `http://localhost:5233`. O Vite faz proxy de `/api` para a porta `5099`
 2. **Modelagem / Schema** — o DDL real e a justificativa de cada tabela.
 3. **Benchmark de escrita** — dispara uma carga write-heavy e acompanha throughput e
    latência ao vivo (SSE). Compare **Cassandra × ScyllaDB** e **bucketed × hot partition**.
+   Veja abaixo o que esperar de cada engine.
 4. **Particionamento** — calcula tokens Murmur3 reais e mostra a distribuição no anel.
 5. **Consulta série temporal** — lê uma partição (sensor + dia) e mostra o clustering.
 
@@ -116,6 +117,48 @@ Abra `http://localhost:5233`. O Vite faz proxy de `/api` para a porta `5099`
 
 O `day` é um bucket **`text`** (`YYYY-MM-DD`) — padrão idiomático em modelagem time-series
 que mantém o token de partição estável e **verificável** via `SELECT token(sensor_id, day)`.
+
+## O antipadrão: hot partition
+
+A chave primária tem duas metades com papéis distintos, e só o **parêntese interno** conta para
+a distribuição:
+
+```
+PRIMARY KEY ( (sensor_id, day) , reading_at )
+              └── partição ──┘   └ clustering ┘
+                  vira TOKEN         só ORDENA dentro da partição
+```
+
+O `sensor_id` aparece nas **duas** tabelas — a diferença é de que lado do parêntese ele cai:
+
+| | Chave | Efeito |
+|---|---|---|
+| `telemetry_by_sensor_day` | `((sensor_id, day), reading_at)` | cada sensor → um token → espalha pelo anel; `day` limita o tamanho da partição |
+| `telemetry_hot` | `((bucket), reading_at, sensor_id)` | `bucket` é sempre `'ALL'` → **um único token** → tudo numa partição só |
+
+Dá para verificar direto no banco — todas as linhas da `telemetry_hot` têm o mesmo token:
+
+```bash
+docker exec cass-demo-cassandra cqlsh -e \
+  "SELECT token(bucket), bucket FROM iot.telemetry_hot PER PARTITION LIMIT 3;"
+```
+
+### O que esperar do benchmark (importante)
+
+As duas tabelas têm **as mesmas colunas e a mesma compaction** de propósito, para o benchmark
+isolar o particionamento em vez de medir tamanho de payload. Ainda assim, **as duas engines não
+reagem igual neste setup single-node**:
+
+- **ScyllaDB** — queda nítida (~1,5x de throughput). A arquitetura *shard-per-core* prende a
+  partição única a **um core**, enquanto a bucketed usa todos. O antipadrão se prova aqui.
+- **Cassandra** — **empate, e isso é esperado.** Ele não faz sharding por core, então num nó só
+  com RF=1 a partição quente não tem penalidade no caminho de *escrita*: tudo iria para aquele nó
+  de qualquer jeito. O custo dela é real, mas aparece na **leitura e na compaction** conforme a
+  partição cresce sem limite — e, num cluster multi-nó, como *hotspot* de nó. Uma rajada curta de
+  escrita num nó só não tem como mostrar isso.
+
+A causa raiz, que vale para as duas engines, está na aba **Particionamento**: no modo hot todos os
+tokens colapsam em um único ponto do anel.
 
 ## Sobre o cálculo de token (Murmur3)
 
